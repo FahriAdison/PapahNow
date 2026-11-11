@@ -52,6 +52,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -59,6 +60,7 @@ import androidx.lifecycle.lifecycleScope
 import com.papahchan.papahnow.auth.GfnAuthManager
 import com.papahchan.papahnow.diagnostics.CrashDiagnostics
 import com.papahchan.papahnow.input.GfnGamepadController
+import com.papahchan.papahnow.session.CloudmatchZoneValidator
 import com.papahchan.papahnow.session.GfnSessionClient
 import com.papahchan.papahnow.session.SignalingServerInfo
 import com.papahchan.papahnow.signaling.GfnSignalingClient
@@ -111,7 +113,7 @@ class MainActivity : ComponentActivity() {
         private const val VIDEO_AFTER_ICE_TIMEOUT_MS = 10_000L
     }
 
-    private val authManager = GfnAuthManager()
+    private val authManager by lazy { GfnAuthManager(this) }
 
     /**
      * Stable per-install device id for BOTH the x-device-id header and the
@@ -129,7 +131,8 @@ class MainActivity : ComponentActivity() {
     /** Cloudmatch base for the selected zone; empty zone falls back to prod. */
     private fun cloudmatchBaseUrl(): String {
         val zone = cloudmatchZone.trim().ifBlank { DEFAULT_CLOUDMATCH_ZONE }
-        return "https://$zone.cloudmatchbeta.nvidiagrid.net"
+        val safeZone = if (CloudmatchZoneValidator.isValid(zone)) zone else DEFAULT_CLOUDMATCH_ZONE
+        return CloudmatchZoneValidator.baseUrl(safeZone)
     }
 
     private var signalingClient: GfnSignalingClient? = null
@@ -142,6 +145,7 @@ class MainActivity : ComponentActivity() {
     // Owned by the Activity lifecycle: cancelled on Disconnect/onDestroy so a
     // queued session cannot keep polling and claiming in the background.
     private var connectionJob: Job? = null
+    private var debugSequenceJob: Job? = null
     // Fires when signaling/ICE stalls; cancelled as soon as the next expected
     // milestone (offer, ICE connected, first video frame) arrives.
     private var watchdogJob: Job? = null
@@ -217,9 +221,10 @@ class MainActivity : ComponentActivity() {
         CrashDiagnostics.install(applicationContext)
 
         // Zone is persisted so the selected route survives app restarts.
-        cloudmatchZone = getSharedPreferences(APP_PREFS, Context.MODE_PRIVATE)
+        val storedZone = getSharedPreferences(APP_PREFS, Context.MODE_PRIVATE)
             .getString(CLOUDMATCH_ZONE_KEY, DEFAULT_CLOUDMATCH_ZONE)
             ?: DEFAULT_CLOUDMATCH_ZONE
+        cloudmatchZone = if (CloudmatchZoneValidator.isValid(storedZone)) storedZone else DEFAULT_CLOUDMATCH_ZONE
 
         // Read (and clear) what the previous run left behind, so a death without
         // a catchable exception is still visible via the persisted stage record.
@@ -251,12 +256,20 @@ class MainActivity : ComponentActivity() {
 
     private fun handleAuthIntent(intent: Intent?) {
         val uri = intent?.data ?: return
-        Log.i(TAG, "Received deep link intent: $uri")
+        Log.i(TAG, "Received deep link intent: ${uri.scheme}://${uri.host} (codeLen=${uri.getQueryParameter("code")?.length ?: 0}, stateLen=${uri.getQueryParameter("state")?.length ?: 0})")
         if (uri.scheme == "nvidia" && uri.host == "auth_redirect") {
             val code = uri.getQueryParameter("code")
+            val state = uri.getQueryParameter("state")
             val error = uri.getQueryParameter("error")
             if (!code.isNullOrEmpty()) {
-                Log.i(TAG, "Authorization code received from redirect: $code")
+                if (!authManager.verifyState(state)) {
+                    Log.w(TAG, "OAuth state mismatch; rejecting callback")
+                    errorMessage = "Login gagal: state tidak cocok"
+                    authCodeInput = ""
+                    // Jangan klaim DISCONNECTED bila sesi masih hidup; cukup pesan sementara.
+                    return
+                }
+                Log.i(TAG, "Authorization code received from redirect (length=${code.length})")
                 // Never leave a previous session running when a new login flow
                 // is about to create another one.
                 if (connectionState != ConnectionState.DISCONNECTED) {
@@ -269,10 +282,14 @@ class MainActivity : ComponentActivity() {
                     proceedWithAuthCode(code)
                 }
             } else if (!error.isNullOrEmpty()) {
-                val errorDesc = uri.getQueryParameter("error_description") ?: error
+                val rawDesc = uri.getQueryParameter("error_description") ?: error
+                val errorDesc = rawDesc.replace(Regex("""[\r\n\t\p{Cntrl}]"""), " ").trim()
                 Log.e(TAG, "OAuth error from redirect: $errorDesc")
                 errorMessage = "Login Error: $errorDesc"
-                connectionState = ConnectionState.DISCONNECTED
+                authCodeInput = ""
+                if (connectionState == ConnectionState.AUTHENTICATING) {
+                    connectionState = ConnectionState.DISCONNECTED
+                }
             }
         }
     }
@@ -339,11 +356,13 @@ class MainActivity : ComponentActivity() {
             // GFNJWT session API expects the GFN client token, not the OAuth access token.
             val sessionToken = tokens.clientToken ?: tokens.accessToken
             authTokenInput = sessionToken
+            authCodeInput = ""
             statusDetail = "Token obtained! Creating session..."
             createSessionAndConnectInternal(sessionToken)
         }.onFailure { ex ->
-            Log.e(TAG, "Token exchange failed", ex)
-            errorMessage = "Token exchange failed: ${ex.localizedMessage}"
+            Log.e(TAG, "Token exchange failed")
+            errorMessage = "Token exchange failed"
+            authCodeInput = ""
             connectionState = ConnectionState.DISCONNECTED
         }
     }
@@ -725,6 +744,10 @@ class MainActivity : ComponentActivity() {
         connectionState = ConnectionState.DISCONNECTED
         connectionJob?.cancel()
         connectionJob = null
+        authCodeInput = ""
+        gamepadController?.resetTriggerLatch()
+        debugSequenceJob?.cancel()
+        debugSequenceJob = null
         cancelWatchdog()
 
         val client = signalingClient
@@ -1186,7 +1209,8 @@ class MainActivity : ComponentActivity() {
                                     packetsSent = gamepadPacketsSent,
                                     debugStatus = gamepadDebugStatus,
                                     onTestGamepadClick = {
-                                        lifecycleScope.launch {
+                                        debugSequenceJob?.cancel()
+                                        debugSequenceJob = lifecycleScope.launch {
                                             gamepadDebugStatus = "Running debug sequence..."
                                             gamepadController?.runDebugSequence { step ->
                                                 runOnUiThread {
@@ -1243,7 +1267,7 @@ class MainActivity : ComponentActivity() {
 
                         // Bottom Spacer for tabbar
                         item {
-                            Spacer(modifier = Modifier.height(20.dp))
+                            Spacer(modifier = Modifier.height(76.dp))
                         }
                     }
 
@@ -1328,10 +1352,12 @@ class MainActivity : ComponentActivity() {
                     value = cloudmatchZone,
                     onValueChange = { value ->
                         cloudmatchZone = value
-                        getSharedPreferences(APP_PREFS, Context.MODE_PRIVATE)
-                            .edit()
-                            .putString(CLOUDMATCH_ZONE_KEY, value)
-                            .apply()
+                        if (CloudmatchZoneValidator.isValid(value)) {
+                            getSharedPreferences(APP_PREFS, Context.MODE_PRIVATE)
+                                .edit()
+                                .putString(CLOUDMATCH_ZONE_KEY, value)
+                                .apply()
+                        }
                     },
                     label = { Text("Zone (empty = prod)", color = NeonNoir.Txt3) },
                     singleLine = true,
@@ -1371,6 +1397,7 @@ class MainActivity : ComponentActivity() {
                     onValueChange = { authTokenInput = it },
                     label = { Text("Access Token (Bearer ...)", color = NeonNoir.Txt3) },
                     singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedTextColor = NeonNoir.Txt,
                         unfocusedTextColor = NeonNoir.Txt,
@@ -1389,6 +1416,7 @@ class MainActivity : ComponentActivity() {
                     onValueChange = { authCodeInput = it },
                     label = { Text("OAuth Code (from redirect)", color = NeonNoir.Txt3) },
                     singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedTextColor = NeonNoir.Txt,
                         unfocusedTextColor = NeonNoir.Txt,

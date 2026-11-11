@@ -28,6 +28,27 @@ class GfnGamepadController(
     var currentState: GamepadState = GamepadState()
         private set
 
+    @Volatile
+    private var axisTriggerModeLt: Boolean = false
+    @Volatile
+    private var axisTriggerModeRt: Boolean = false
+    @Volatile
+    private var lastDeviceId: Int = -1
+
+    fun resetTriggerLatch() {
+        axisTriggerModeLt = false
+        axisTriggerModeRt = false
+        currentState = currentState.copy(buttons = currentState.buttons and
+            (GfnGamepadPacket.BUTTON_LT or GfnGamepadPacket.BUTTON_RT).inv())
+    }
+
+    private fun maybeResetForDevice(deviceId: Int) {
+        if (deviceId != lastDeviceId) {
+            lastDeviceId = deviceId
+            resetTriggerLatch()
+        }
+    }
+
     private var sequence: Byte = 0
     val totalPacketsSent = AtomicInteger(0)
 
@@ -70,6 +91,8 @@ class GfnGamepadController(
 
         val buttonBit = mapKeyCodeToButtonBit(event.keyCode) ?: return false
 
+        maybeResetForDevice(event.device?.id ?: -1)
+
         val pc = peerConnectionProvider()
         if (pc == null || !pc.isGamepadChannelOpen()) {
             return false
@@ -107,6 +130,9 @@ class GfnGamepadController(
 
         if (!isJoystick) return false
 
+        val deviceId = event.device?.id ?: -1
+        maybeResetForDevice(deviceId)
+
         val pc = peerConnectionProvider()
         if (pc == null || !pc.isGamepadChannelOpen()) {
             return false
@@ -129,17 +155,35 @@ class GfnGamepadController(
         // D-Pad Hat axes (on some controllers D-pad is reported via AXIS_HAT_X / AXIS_HAT_Y)
         val hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X)
         val hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
-        var dpadButtons = currentState.buttons and
+        // Analog triggers (L2/R2) reported as axes on some controllers.
+        val ltAxis = event.getAxisValue(MotionEvent.AXIS_LTRIGGER)
+        val rtAxis = event.getAxisValue(MotionEvent.AXIS_RTRIGGER)
+        // Some controllers expose triggers via AXIS_BRAKE / AXIS_GAS.
+        val ltVal = if (ltAxis != 0f) ltAxis else event.getAxisValue(MotionEvent.AXIS_BRAKE)
+        val rtVal = if (rtAxis != 0f) rtAxis else event.getAxisValue(MotionEvent.AXIS_GAS)
+
+        var buttons = currentState.buttons and
             (GfnGamepadPacket.DPAD_UP or GfnGamepadPacket.DPAD_DOWN or
                 GfnGamepadPacket.DPAD_LEFT or GfnGamepadPacket.DPAD_RIGHT).inv()
 
-        if (hatY < -0.5f) dpadButtons = dpadButtons or GfnGamepadPacket.DPAD_UP
-        if (hatY > 0.5f) dpadButtons = dpadButtons or GfnGamepadPacket.DPAD_DOWN
-        if (hatX < -0.5f) dpadButtons = dpadButtons or GfnGamepadPacket.DPAD_LEFT
-        if (hatX > 0.5f) dpadButtons = dpadButtons or GfnGamepadPacket.DPAD_RIGHT
+        if (hatY < -0.5f) buttons = buttons or GfnGamepadPacket.DPAD_UP
+        if (hatY > 0.5f) buttons = buttons or GfnGamepadPacket.DPAD_DOWN
+        if (hatX < -0.5f) buttons = buttons or GfnGamepadPacket.DPAD_LEFT
+        if (hatX > 0.5f) buttons = buttons or GfnGamepadPacket.DPAD_RIGHT
+
+        if (ltVal > 0.5f) axisTriggerModeLt = true
+        if (rtVal > 0.5f) axisTriggerModeRt = true
+        if (axisTriggerModeLt) {
+            buttons = buttons and GfnGamepadPacket.BUTTON_LT.inv()
+            if (ltVal > 0.5f) buttons = buttons or GfnGamepadPacket.BUTTON_LT
+        }
+        if (axisTriggerModeRt) {
+            buttons = buttons and GfnGamepadPacket.BUTTON_RT.inv()
+            if (rtVal > 0.5f) buttons = buttons or GfnGamepadPacket.BUTTON_RT
+        }
 
         currentState = currentState.copy(
-            buttons = dpadButtons,
+            buttons = buttons,
             leftStickX = lx,
             leftStickY = ly,
             rightStickX = rx,
@@ -167,44 +211,49 @@ class GfnGamepadController(
             return false
         }
 
-        onStep("Starting debug gamepad sequence...")
-        delay(100)
+        try {
+            onStep("Starting debug gamepad sequence...")
+            delay(100)
 
-        // Step 1: Neutral
-        currentState = GamepadState()
-        sendCurrentState()
-        onStep("Step 1/5: Sent neutral state (all 0)")
-        delay(300)
+            // Step 1: Neutral
+            currentState = GamepadState()
+            sendCurrentState()
+            onStep("Step 1/5: Sent neutral state (all 0)")
+            delay(300)
 
-        // Step 2: Press Button A
-        currentState = currentState.copy(buttons = GfnGamepadPacket.BUTTON_A)
-        sendCurrentState()
-        onStep("Step 2/5: Pressed Button A (bitmask 0x10)")
-        delay(500)
+            // Step 2: Press Button A
+            currentState = currentState.copy(buttons = GfnGamepadPacket.BUTTON_A)
+            sendCurrentState()
+            onStep("Step 2/5: Pressed Button A (bitmask 0x10)")
+            delay(500)
 
-        // Step 3: Release Button A
-        currentState = currentState.copy(buttons = 0)
-        sendCurrentState()
-        onStep("Step 3/5: Released Button A")
-        delay(300)
+            // Step 3: Release Button A
+            currentState = currentState.copy(buttons = 0)
+            sendCurrentState()
+            onStep("Step 3/5: Released Button A")
+            delay(300)
 
-        // Step 4: Move Left Stick Right (+1.0) and Up (-1.0)
-        currentState = currentState.copy(leftStickX = 1.0f, leftStickY = -1.0f)
-        sendCurrentState()
-        onStep("Step 4/5: Moved Left Stick (X=+1.0, Y=-1.0/Up)")
-        delay(500)
+            // Step 4: Move Left Stick Right (+1.0) and Up (-1.0)
+            currentState = currentState.copy(leftStickX = 1.0f, leftStickY = -1.0f)
+            sendCurrentState()
+            onStep("Step 4/5: Moved Left Stick (X=+1.0, Y=-1.0/Up)")
+            delay(500)
 
-        // Step 5: Move Right Stick Right (+1.0)
-        currentState = currentState.copy(leftStickX = 0.0f, leftStickY = 0.0f, rightStickX = 1.0f, rightStickY = 0.0f)
-        sendCurrentState()
-        onStep("Step 5/5: Moved Right Stick (X=+1.0)")
-        delay(500)
+            // Step 5: Move Right Stick Right (+1.0)
+            currentState = currentState.copy(leftStickX = 0.0f, leftStickY = 0.0f, rightStickX = 1.0f, rightStickY = 0.0f)
+            sendCurrentState()
+            onStep("Step 5/5: Moved Right Stick (X=+1.0)")
+            delay(500)
 
-        // Step 6: Return to neutral
-        currentState = GamepadState()
-        sendCurrentState()
-        onStep("Complete: Gamepad reset to neutral. Total sent: ${totalPacketsSent.get()}")
-        return true
+            // Step 6: Return to neutral
+            currentState = GamepadState()
+            sendCurrentState()
+            onStep("Complete: Gamepad reset to neutral. Total sent: ${totalPacketsSent.get()}")
+            return true
+        } finally {
+            currentState = GamepadState()
+            sendCurrentState()
+        }
     }
 
     private fun mapKeyCodeToButtonBit(keyCode: Int): Int? = when (keyCode) {

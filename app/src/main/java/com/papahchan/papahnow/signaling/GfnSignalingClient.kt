@@ -117,7 +117,7 @@ class GfnSignalingClient(
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 recordRecentRx(text)
-                Log.d(TAG, "Signaling RECV: $text")
+                Log.d(TAG, "Signaling RECV: (redacted, length=${text.length})")
                 try {
                     val envelope = jsonConfig.decodeFromString<SignalingEnvelope>(text)
 
@@ -170,7 +170,7 @@ class GfnSignalingClient(
                         Log.e(TAG, "Signaling error received: $err")
                     }
                 } catch (e: Exception) {
-                    Log.e(TAG, "Error parsing signaling message: $text", e)
+                    Log.e(TAG, "Error parsing signaling message (length=${text.length})")
                 }
             }
 
@@ -243,9 +243,9 @@ class GfnSignalingClient(
         }
     }
 
-    /** Raw RX messages for the signaling error banner, oldest to newest. */
+    /** Lengths of recent RX messages for the signaling error banner (raw content redacted). */
     fun recentRxSummary(): String = synchronized(recentRx) {
-        recentRx.joinToString(" | ")
+        recentRx.map { it.length }.joinToString(" | ") { "len=$it" }
     }
 
     /** Summary of the most recent answer transmitted. */
@@ -274,7 +274,7 @@ class GfnSignalingClient(
         )
         val json = jsonConfig.encodeToString(wrapper)
         Log.i(TAG, "Signaling SEND ANSWER to peer $targetPeerId (SDP length: ${sdp.length})")
-        Log.d(TAG, "Signaling ANSWER raw: $json")
+        Log.d(TAG, "Signaling ANSWER sent (SDP length: ${sdp.length})")
         lastAnswerSummary =
             "type=answer sdpLen=${sdp.length} nvstSdpLen=${nvstSdp?.length ?: 0} " +
                 "from=$clientId to=$targetPeerId"
