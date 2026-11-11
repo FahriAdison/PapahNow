@@ -2,6 +2,7 @@ package com.papahchan.papahnow.webrtc
 
 import android.content.Context
 import android.util.Log
+import com.papahchan.papahnow.diagnostics.UrlRedaction
 import com.papahchan.papahnow.signaling.IceServerConfig
 import com.papahchan.papahnow.signaling.NvstSdpBuilder
 import org.webrtc.DataChannel
@@ -578,7 +579,7 @@ class GfnPeerConnection(
 
     /** Counts, candidate types, active ICE URLs, and last known states for the banner. */
     fun iceDiagnosticSummary(): String {
-        val iceUrls = usedIceServerUrls.joinToString(", ").ifEmpty { "n/a" }
+        val iceUrls = usedIceServerUrls.map { UrlRedaction.stripUrlUserinfo(it) }.joinToString(", ").ifEmpty { "n/a" }
         val pendingRemote = synchronized(iceLock) { pendingRemoteIceCandidates.size }
         val pendingLocal = synchronized(iceLock) { pendingLocalIceCandidates.size }
         return "ICE diagnostics: localCandidatesSent=$localIceCandidateCount, " +

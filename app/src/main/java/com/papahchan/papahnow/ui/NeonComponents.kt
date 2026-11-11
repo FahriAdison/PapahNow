@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -1164,8 +1165,9 @@ fun NeonBottomTabbar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(56.dp)
             .background(Color(0xFA090C16))
+            .navigationBarsPadding()
+            .height(56.dp)
             .border(1.dp, NeonNoir.Line)
             .padding(horizontal = 8.dp),
         horizontalArrangement = Arrangement.SpaceAround,

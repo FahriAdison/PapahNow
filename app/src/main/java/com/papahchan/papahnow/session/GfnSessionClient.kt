@@ -3,6 +3,7 @@ package com.papahchan.papahnow.session
 import android.util.Log
 import com.papahchan.papahnow.diagnostics.CrashDiagnostics
 import com.papahchan.papahnow.network.GfnHttpClients
+import com.papahchan.papahnow.diagnostics.UrlRedaction
 import com.papahchan.papahnow.signaling.IceServerConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -121,6 +122,19 @@ class GfnSessionClient(
         // claim/resume flow takes over. Five consecutive 500s means the endpoint is
         // wedged, so stop instead of blind-polling for 30 minutes.
         private const val MAX_CONSECUTIVE_POLL_500S = 5
+
+        fun isPermanentPollError(code: Int): Boolean = code in 400..499 && code != 429 && code != 408
+        fun redactIceCredentials(body: String): String {
+            var out = body
+            out = Regex("""\"username"\s*:\s*"(?:\\.|[^"\\])*"""").replace(out, "\"username\":\"<redacted>\"")
+            out = Regex("""\"credential"\s*:\s*"(?:\\.|[^"\\])*"""").replace(out, "\"credential\":\"<redacted>\"")
+            out = Regex("""\"((?:\\.|[^"\\])*)\"""").replace(out) { m ->
+                val inner = m.groupValues[1]
+                val stripped = UrlRedaction.stripUrlUserinfo(inner)
+                if (stripped != inner) "\"$stripped\"" else m.value
+            }
+            return out
+        }
 
         // BINARY HOST TEST: prod (NanaPlay's default host, GfnApi.kt
         // DEFAULT_STREAMING_SERVICE_URL) instead of the earlier ap-india
@@ -691,7 +705,7 @@ class GfnSessionClient(
                 prefetchHttpCode = prefetchResponse.code
                 val prefetchBody = prefetchResponse.body?.string() ?: ""
                 Log.i(TAG, "Claim prefetch: host=$host, HTTP ${prefetchResponse.code}")
-                Log.d(TAG, "Claim prefetch body: ${prefetchBody.take(2000)}")
+                Log.d(TAG, "Claim prefetch body: (redacted, length=${prefetchBody.length})")
                 if (prefetchResponse.isSuccessful) {
                     // Re-resolve from raw JSON; the strict SessionResponse decode can
                     // fail on real responses and silently leave the stale host here.
@@ -741,9 +755,9 @@ class GfnSessionClient(
                         .orEmpty()
                     Log.i(TAG, "Claim response latest host: $latestHost")
                 } else {
-                    Log.w(TAG, "Session claim failed: HTTP ${response.code}: $responseBody")
+                    Log.w(TAG, "Session claim failed: HTTP ${response.code} (body redacted, length=${responseBody.length})")
                 }
-                Log.d(TAG, "Claim response body: $responseBody")
+                Log.d(TAG, "Claim response body: (redacted, length=${responseBody.length})")
                 ClaimOutcome(
                     host = claimHost,
                     url = url,
@@ -879,7 +893,7 @@ class GfnSessionClient(
             append("Claim session.status: $sessionStatus")
             if (claim.responseBody.isNotBlank()) {
                 append("\nClaim response (max 1500):\n")
-                append(claim.responseBody.take(1500))
+                append(redactIceCredentials(claim.responseBody).take(1500))
             }
         }
     }
@@ -910,7 +924,7 @@ class GfnSessionClient(
         append("Create:\n")
         append("  URL: POST $createUrl\n")
         append("  Response:\n")
-        append(createBody).append('\n')
+        append(redactIceCredentials(createBody)).append('\n')
         append("Claim:\n")
         if (claim == null) {
             append("  attempted: no (session never became ready with a server host)\n")
@@ -926,7 +940,7 @@ class GfnSessionClient(
             append("  URL: PUT ${claim.url}\n")
             if (!accepted && claim.responseBody.isNotBlank()) {
                 append("  Response (max 1500):\n")
-                append(claim.responseBody.take(1500)).append('\n')
+                append(redactIceCredentials(claim.responseBody).take(1500)).append('\n')
             }
         }
         append("Polls:\n")
@@ -938,7 +952,7 @@ class GfnSessionClient(
         append("Last poll:\n")
         append("  URL: GET ${lastPollUrl.ifBlank { "n/a" }}\n")
         append("  Response:\n")
-        append(lastPollBody.take(3000))
+        append(redactIceCredentials(lastPollBody).take(3000))
     }
 
     /**
@@ -1029,7 +1043,7 @@ class GfnSessionClient(
                     append("Request body:\n")
                     append(payload).append('\n')
                     append("Response:\n")
-                    append(body)
+                    append(redactIceCredentials(body))
                 }
                 Log.e(TAG, detail)
                 return@withContext Result.failure(Exception(detail))
@@ -1062,6 +1076,7 @@ class GfnSessionClient(
             var lastPollBody = ""
             var terminalStatus: Int? = null
             var consecutivePoll500s = 0
+            var permanentPollErrorCode: Int? = null
             var consecutiveTransportFailures = 0
             var consecutive500Abort = false
             while (retries < MAX_POLL_ATTEMPTS) {
@@ -1109,8 +1124,14 @@ class GfnSessionClient(
                 lastPollBody = body
                 if (!pollResponse.isSuccessful) {
                     pollLines += "Poll $retries/$MAX_POLL_ATTEMPTS: HTTP ${pollResponse.code}, status=n/a, connectionInfo=no, url=$pollUrl"
-                    Log.w(TAG, "Poll $retries/$MAX_POLL_ATTEMPTS failed: HTTP ${pollResponse.code}: $body")
+                    Log.w(TAG, "Poll $retries/$MAX_POLL_ATTEMPTS failed: HTTP ${pollResponse.code} (body redacted, length=${body.length})")
                     val failedHost = runCatching { URI(pollUrl).host }.getOrNull() ?: pollUrl
+                    if (isPermanentPollError(pollResponse.code)) {
+                        permanentPollErrorCode = pollResponse.code
+                        pollLines += "Stopped: HTTP ${pollResponse.code} (permanent client error)"
+                        onProgress("Session poll stopped: HTTP ${pollResponse.code} @ $failedHost — sesi ditolak server, coba login ulang / ganti server")
+                        break
+                    }
                     if (pollResponse.code == 500) {
                         consecutivePoll500s++
                         if (consecutivePoll500s >= MAX_CONSECUTIVE_POLL_500S) {
@@ -1213,6 +1234,7 @@ class GfnSessionClient(
             if (terminalStatus != null || !session.isReady() || !claimed) {
                 val stopReason = when {
                     terminalStatus != null -> "terminal status=$terminalStatus"
+                    permanentPollErrorCode != null -> "HTTP $permanentPollErrorCode (permanent client error)"
                     consecutive500Abort ->
                         "$consecutivePoll500s consecutive HTTP 500 poll responses " +
                             "(claim outcome and last 500 body below)"
@@ -1328,7 +1350,7 @@ class GfnSessionClient(
                         Log.i(TAG, "Cloudmatch session stop accepted: HTTP ${response.code}")
                         Result.success(response.code)
                     } else {
-                        Log.w(TAG, "Cloudmatch session stop failed: HTTP ${response.code}: $body")
+                        Log.w(TAG, "Cloudmatch session stop failed: HTTP ${response.code} (body redacted, length=${body.length})")
                         Result.failure(Exception("HTTP ${response.code}: ${body.take(500)}"))
                     }
                 }
