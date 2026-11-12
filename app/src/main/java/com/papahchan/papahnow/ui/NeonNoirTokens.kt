@@ -58,7 +58,8 @@ data class NeonGame(
     val savedTime: String? = null,
     val category: String = "all", // "all", "controller", "touch", "free", "coop"
     val gradientTop: Color = Color(0xFF182034),
-    val gradientBottom: Color = Color(0xFF0A0E1A)
+    val gradientBottom: Color = Color(0xFF0A0E1A),
+    val artworkUrl: String? = null
 )
 
 data class HeroSlide(

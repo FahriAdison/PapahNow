@@ -58,6 +58,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.lifecycleScope
 import com.papahchan.papahnow.auth.GfnAuthManager
+import com.papahchan.papahnow.catalog.GfnCatalogException
+import com.papahchan.papahnow.catalog.GfnCatalogGame
+import com.papahchan.papahnow.catalog.GfnCatalogRepository
 import com.papahchan.papahnow.diagnostics.CrashDiagnostics
 import com.papahchan.papahnow.input.GfnGamepadController
 import com.papahchan.papahnow.session.CloudmatchZoneValidator
@@ -65,23 +68,26 @@ import com.papahchan.papahnow.session.GfnSessionClient
 import com.papahchan.papahnow.session.SignalingServerInfo
 import com.papahchan.papahnow.signaling.GfnSignalingClient
 import com.papahchan.papahnow.ui.NeonBottomTabbar
-import com.papahchan.papahnow.ui.NeonCatalog
+import com.papahchan.papahnow.ui.NeonCatalogEmptyState
+import com.papahchan.papahnow.ui.NeonCatalogErrorState
+import com.papahchan.papahnow.ui.NeonCatalogLoadingState
 import com.papahchan.papahnow.ui.NeonCommandPalette
 import com.papahchan.papahnow.ui.NeonDiagnosticsCard
-import com.papahchan.papahnow.ui.NeonHeroCarousel
+import com.papahchan.papahnow.ui.NeonGame
+import com.papahchan.papahnow.ui.NeonGfnCatalogRail
 import com.papahchan.papahnow.ui.NeonNoir
-import com.papahchan.papahnow.ui.NeonRailLandscape
-import com.papahchan.papahnow.ui.NeonRailPortrait
 import com.papahchan.papahnow.ui.NeonSearchBar
 import com.papahchan.papahnow.ui.NeonTopBar
 import com.papahchan.papahnow.webrtc.GfnPeerConnection
 import com.papahchan.papahnow.webrtc.StreamRenderer
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.webrtc.DataChannel
 import org.webrtc.PeerConnection
 import org.webrtc.RendererCommon
@@ -95,6 +101,19 @@ enum class ConnectionState(val label: String) {
     SIGNALING("Signaling..."),
     CONNECTING("Connecting WebRTC..."),
     STREAMING("Streaming")
+}
+
+private sealed interface CatalogUiState {
+    data object Loading : CatalogUiState
+    data object Empty : CatalogUiState
+    data class Error(val message: String) : CatalogUiState
+    data class Ready(
+        val games: List<NeonGame>,
+        val totalCount: Int,
+        val nextCursor: String?,
+        val isLoadingMore: Boolean = false,
+        val loadMoreError: String? = null
+    ) : CatalogUiState
 }
 
 class MainActivity : ComponentActivity() {
@@ -114,6 +133,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private val authManager by lazy { GfnAuthManager(this) }
+    private val catalogRepository by lazy { GfnCatalogRepository() }
 
     /**
      * Stable per-install device id for BOTH the x-device-id header and the
@@ -145,6 +165,8 @@ class MainActivity : ComponentActivity() {
     // Owned by the Activity lifecycle: cancelled on Disconnect/onDestroy so a
     // queued session cannot keep polling and claiming in the background.
     private var connectionJob: Job? = null
+    private var catalogLoadJob: Job? = null
+    private var catalogMoreJob: Job? = null
     private var debugSequenceJob: Job? = null
     // Fires when signaling/ICE stalls; cancelled as soon as the next expected
     // milestone (offer, ICE connected, first video frame) arrives.
@@ -172,6 +194,9 @@ class MainActivity : ComponentActivity() {
     // Persisted crash record from the previous run; cleared from prefs once shown.
     private var lastCrash by mutableStateOf<String?>(null)
     private var authTokenInput by mutableStateOf("")
+    private var authSessionToken by mutableStateOf("")
+    private var authProfileName by mutableStateOf("")
+    private var connectAfterLogin = true
     private var directSignalingUrlInput by mutableStateOf("")
     private var authCodeInput by mutableStateOf("")
     private var cloudmatchZone by mutableStateOf(DEFAULT_CLOUDMATCH_ZONE)
@@ -181,6 +206,7 @@ class MainActivity : ComponentActivity() {
     private var activeTab by mutableStateOf("home")
     private var showCommandPalette by mutableStateOf(false)
     private var toastMessage by mutableStateOf<String?>(null)
+    private var catalogState by mutableStateOf<CatalogUiState>(CatalogUiState.Loading)
 
     private fun showNeonToast(message: String) {
         toastMessage = message
@@ -190,6 +216,103 @@ class MainActivity : ComponentActivity() {
                 toastMessage = null
             }
         }
+    }
+
+    private fun loadCatalog() {
+        catalogLoadJob?.cancel()
+        catalogMoreJob?.cancel()
+        catalogState = CatalogUiState.Loading
+        catalogLoadJob = lifecycleScope.launch {
+            try {
+                val page = withContext(Dispatchers.IO) { catalogRepository.fetchPage() }
+                val games = page.games.map(::toNeonGame)
+                catalogState = if (games.isEmpty()) {
+                    CatalogUiState.Empty
+                } else {
+                    CatalogUiState.Ready(
+                        games = games,
+                        totalCount = page.totalCount.coerceAtLeast(games.size),
+                        nextCursor = page.nextCursor
+                    )
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.w(TAG, "GFN catalog request failed (${e.javaClass.simpleName})")
+                catalogState = CatalogUiState.Error(
+                    if (e is GfnCatalogException) e.message ?: "Katalog GFN gagal dimuat."
+                    else "Koneksi ke katalog GFN gagal. Periksa jaringan lalu coba lagi."
+                )
+            }
+        }
+    }
+
+    private fun loadMoreCatalog() {
+        val current = catalogState as? CatalogUiState.Ready ?: return
+        val cursor = current.nextCursor ?: return
+        if (current.isLoadingMore) return
+        catalogState = current.copy(isLoadingMore = true, loadMoreError = null)
+        catalogMoreJob = lifecycleScope.launch {
+            try {
+                val page = withContext(Dispatchers.IO) { catalogRepository.fetchPage(cursor) }
+                val latest = catalogState as? CatalogUiState.Ready ?: return@launch
+                val combined = (latest.games + page.games.map(::toNeonGame)).distinctBy { it.id }
+                catalogState = latest.copy(
+                    games = combined,
+                    totalCount = page.totalCount.coerceAtLeast(combined.size),
+                    nextCursor = page.nextCursor?.takeIf { it != cursor },
+                    isLoadingMore = false,
+                    loadMoreError = null
+                )
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                val latest = catalogState as? CatalogUiState.Ready ?: return@launch
+                catalogState = latest.copy(
+                    isLoadingMore = false,
+                    loadMoreError = if (e is GfnCatalogException) e.message ?: "Halaman katalog gagal dimuat."
+                    else "Koneksi terputus saat memuat game berikutnya."
+                )
+            }
+        }
+    }
+
+    private fun toNeonGame(game: GfnCatalogGame): NeonGame {
+        val controls = game.supportedControls
+        val hasController = controls.any { it.contains("GAMEPAD") || it == "CONTROLLER" }
+        val hasTouch = controls.contains("TOUCH")
+        val hasKeyboard = controls.contains("KEYBOARD") || controls.contains("MOUSE")
+        val inputBadge = when {
+            hasTouch && hasController -> "🎮/👆"
+            hasTouch -> "👆"
+            hasController -> "🎮"
+            hasKeyboard -> "⌨"
+            else -> "GFN"
+        }
+        val metadata = buildList {
+            add("Input: ${game.inputLabel}")
+            if (game.rtxSupported) add("RTX")
+            if (game.coOpSupported) add("Co-op")
+        }.joinToString(" • ")
+        val category = when {
+            game.coOpSupported -> "coop"
+            hasTouch -> "touch"
+            hasController -> "controller"
+            game.freeToPlay -> "free"
+            else -> "all"
+        }
+        return NeonGame(
+            id = game.id,
+            title = game.title,
+            meta = metadata,
+            inputBadge = inputBadge,
+            tag = when {
+                game.rtxSupported -> "RTX"
+                game.freeToPlay -> "Gratis"
+                else -> "GFN"
+            },
+            tagType = if (game.freeToPlay) "free" else null,
+            category = category,
+            artworkUrl = game.artworkUrl
+        )
     }
 
     private fun getTelemetryDisplay(): String {
@@ -226,6 +349,11 @@ class MainActivity : ComponentActivity() {
             ?: DEFAULT_CLOUDMATCH_ZONE
         cloudmatchZone = if (CloudmatchZoneValidator.isValid(storedZone)) storedZone else DEFAULT_CLOUDMATCH_ZONE
 
+        authManager.loadSavedSession()?.let { savedSession ->
+            authSessionToken = savedSession.sessionToken
+            authProfileName = savedSession.profile.displayName
+        }
+
         // Read (and clear) what the previous run left behind, so a death without
         // a catchable exception is still visible via the persisted stage record.
         CrashDiagnostics.consumeStage()?.let { lastStage ->
@@ -247,6 +375,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             PapahNowScreen()
         }
+        loadCatalog()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -275,17 +404,16 @@ class MainActivity : ComponentActivity() {
                 if (connectionState != ConnectionState.DISCONNECTED) {
                     disconnectAll()
                 }
-                authCodeInput = code
+                // Keep the credential only in the exchange call, never in the visible debug field.
+                authCodeInput = ""
                 errorMessage = null
                 statusDetail = "Auth code received. Exchanging token..."
                 startConnectionJob {
                     proceedWithAuthCode(code)
                 }
             } else if (!error.isNullOrEmpty()) {
-                val rawDesc = uri.getQueryParameter("error_description") ?: error
-                val errorDesc = rawDesc.replace(Regex("""[\r\n\t\p{Cntrl}]"""), " ").trim()
-                Log.e(TAG, "OAuth error from redirect: $errorDesc")
-                errorMessage = "Login Error: $errorDesc"
+                Log.w(TAG, "OAuth error received from redirect")
+                errorMessage = if (error == "access_denied") "Login dibatalkan." else "Login NVIDIA gagal."
                 authCodeInput = ""
                 if (connectionState == ConnectionState.AUTHENTICATING) {
                     connectionState = ConnectionState.DISCONNECTED
@@ -318,32 +446,52 @@ class MainActivity : ComponentActivity() {
 
         // Case 3: Manual Auth Code already present
         if (authCodeInput.isNotBlank()) {
+            connectAfterLogin = true
             startConnectionJob {
                 proceedWithAuthCode(authCodeInput.trim())
             }
             return
         }
 
+        if (authSessionToken.isNotBlank()) {
+            createSessionAndConnect(authSessionToken)
+            return
+        }
+
         // Case 4: Launch Browser OAuth2 Flow
-        launchOAuthLogin()
+        launchOAuthLogin(connectAfterLogin = true)
     }
 
-    private fun launchOAuthLogin() {
+    private fun launchOAuthLogin(connectAfterLogin: Boolean) {
+        this.connectAfterLogin = connectAfterLogin
+        val authUrl = try {
+            authManager.createAuthorizationUrl()
+        } catch (e: Exception) {
+            errorMessage = "Tidak bisa memulai login NVIDIA."
+            if (connectionState == ConnectionState.AUTHENTICATING) {
+                connectionState = ConnectionState.DISCONNECTED
+            }
+            return
+        }
         try {
-            connectionState = ConnectionState.AUTHENTICATING
-            statusDetail = "Opening browser for NVIDIA login..."
-            val authUrl = authManager.createAuthorizationUrl()
+            // Keep an existing stream/connection visible if login is invoked from another path.
+            if (connectionState == ConnectionState.DISCONNECTED) {
+                connectionState = ConnectionState.AUTHENTICATING
+            }
+            statusDetail = "Login NVIDIA dibuka. Jika wilayahmu tidak didukung, pilih ‘Show providers for other regions’."
             val customTabsIntent = CustomTabsIntent.Builder().build()
             customTabsIntent.launchUrl(this, Uri.parse(authUrl))
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to launch Custom Tab", e)
+            Log.w(TAG, "Custom Tab unavailable; opening system browser")
             // Fallback: standard ACTION_VIEW
             try {
-                val authUrl = authManager.createAuthorizationUrl()
                 startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(authUrl)))
             } catch (fallbackEx: Exception) {
-                errorMessage = "Cannot open browser: ${fallbackEx.localizedMessage}"
-                connectionState = ConnectionState.DISCONNECTED
+                authManager.clearPkce()
+                errorMessage = "Tidak bisa membuka halaman login."
+                if (connectionState == ConnectionState.AUTHENTICATING) {
+                    connectionState = ConnectionState.DISCONNECTED
+                }
             }
         }
     }
@@ -354,16 +502,32 @@ class MainActivity : ComponentActivity() {
         val result = authManager.exchangeAuthorizationCode(code)
         result.onSuccess { tokens ->
             // GFNJWT session API expects the GFN client token, not the OAuth access token.
-            val sessionToken = tokens.clientToken ?: tokens.accessToken
-            authTokenInput = sessionToken
+            val sessionToken = tokens.sessionToken()
             authCodeInput = ""
-            statusDetail = "Token obtained! Creating session..."
-            createSessionAndConnectInternal(sessionToken)
+            val profile = authManager.fetchUserProfile(tokens.accessToken, tokens.idToken)
+            if (!authManager.saveSession(tokens, profile)) {
+                errorMessage = "Login gagal disimpan dengan aman. Coba lagi."
+                connectionState = ConnectionState.DISCONNECTED
+                return@onSuccess
+            }
+            authSessionToken = sessionToken
+            authProfileName = profile.displayName
+            authTokenInput = ""
+            if (connectAfterLogin) {
+                statusDetail = "Login berhasil. Memulai sesi..."
+                createSessionAndConnectInternal(sessionToken)
+            } else {
+                connectionState = ConnectionState.DISCONNECTED
+                statusDetail = "Login sebagai ${profile.displayName}."
+                errorMessage = null
+            }
         }.onFailure { ex ->
             Log.e(TAG, "Token exchange failed")
             errorMessage = "Token exchange failed"
             authCodeInput = ""
-            connectionState = ConnectionState.DISCONNECTED
+            if (connectionState == ConnectionState.AUTHENTICATING) {
+                connectionState = ConnectionState.DISCONNECTED
+            }
         }
     }
 
@@ -415,12 +579,23 @@ class MainActivity : ComponentActivity() {
             statusDetail = "Session created (${serverInfo.sessionId}). Connecting signaling..."
             connectSignaling(serverInfo)
         }.onFailure { ex ->
-            Log.e(TAG, "Session creation failed", ex)
+            Log.e(TAG, "Session creation failed (${ex.javaClass.simpleName})")
+            val savedSessionRejected = authToken == authSessionToken &&
+                Regex("\\bHTTP 401\\b").containsMatchIn(ex.localizedMessage.orEmpty())
+            if (savedSessionRejected) {
+                authManager.clearSavedSession()
+                authSessionToken = ""
+                authProfileName = ""
+            }
             // Stop any allocation that was created before the failure (queue
             // timeout, claim failure, ...) instead of letting it burn quota.
             teardownConnection(
                 statusText = "Disconnected",
-                errorText = "Session creation failed: ${ex.localizedMessage}",
+                errorText = if (savedSessionRejected) {
+                    "Sesi login sudah tidak berlaku. Login ulang untuk melanjutkan."
+                } else {
+                    "Gagal membuat sesi. Coba lagi atau cek koneksi."
+                },
                 recreate = true
             )
         }
@@ -1000,7 +1175,8 @@ class MainActivity : ComponentActivity() {
                         },
                         onAvatarClick = {
                             showDebugPanel = !showDebugPanel
-                        }
+                        },
+                        profileInitial = authProfileName.trim().take(1).uppercase().ifBlank { "P" }
                     )
 
                     // Scrollable Main Content
@@ -1135,16 +1311,43 @@ class MainActivity : ComponentActivity() {
                             }
                         }
 
-                        // Hero Carousel (True Full-Bleed)
                         item {
-                            NeonHeroCarousel(
-                                onLaunchClick = { slide ->
-                                    showNeonToast("Katalog menyusul (Preview: ${slide.title})")
-                                },
-                                onLibraryClick = {
-                                    showNeonToast("Pustaka Cloud — fitur katalog sedang disiapkan.")
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 6.dp)
+                                    .background(NeonNoir.Ink850, RoundedCornerShape(NeonNoir.RadiusMd))
+                                    .border(1.dp, NeonNoir.Line, RoundedCornerShape(NeonNoir.RadiusMd))
+                                    .padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (authSessionToken.isBlank()) "Belum login" else "Login sebagai $authProfileName",
+                                        color = NeonNoir.Txt,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 13.sp
+                                    )
+                                    Text(
+                                        text = if (authSessionToken.isBlank())
+                                            "Jika Indonesia tak didukung, pilih ‘Show providers for other regions’."
+                                        else "Sesi akun tersimpan aman di perangkat ini.",
+                                        color = NeonNoir.Txt2,
+                                        fontSize = 10.5.sp
+                                    )
                                 }
-                            )
+                                Button(
+                                    onClick = { launchOAuthLogin(connectAfterLogin = false) },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (authSessionToken.isBlank()) NeonNoir.Amber else NeonNoir.Ink900,
+                                        contentColor = if (authSessionToken.isBlank()) NeonNoir.AmberInk else NeonNoir.Txt
+                                    ),
+                                    shape = RoundedCornerShape(NeonNoir.RadiusSm)
+                                ) {
+                                    Text(if (authSessionToken.isBlank()) "Login" else "Ganti akun", fontSize = 12.sp)
+                                }
+                            }
                         }
 
                         // Mobile Search Bar Trigger
@@ -1155,39 +1358,23 @@ class MainActivity : ComponentActivity() {
                             )
                         }
 
-                        // Rail 1: Lanjutkan Sesi (Landscape 16:9)
+                        // The Beranda catalog is backed only by live GFN GraphQL results.
                         item {
-                            NeonRailLandscape(
-                                title = "Lanjutkan Sesi (Konsep / Preview)",
-                                subtitle = "Riwayat Cloud",
-                                onGameClick = { game ->
-                                    showNeonToast("Katalog menyusul (Preview: ${game.title})")
-                                }
-                            )
-                        }
-
-                        // Rail 2: Performa Tinggi • Rig RTX (Portrait)
-                        item {
-                            NeonRailPortrait(
-                                title = "Performa Tinggi • Rig RTX (Preview)",
-                                actionLabel = "Konsep / Preview",
-                                items = NeonCatalog.rtxRail,
-                                onGameClick = { game ->
-                                    showNeonToast("Katalog menyusul (Preview: ${game.title})")
-                                }
-                            )
-                        }
-
-                        // Rail 3: Gratis & Instan Tanpa Antrean (Portrait)
-                        item {
-                            NeonRailPortrait(
-                                title = "Gratis & Instan Tanpa Antrean (Preview)",
-                                actionLabel = "Konsep / Preview",
-                                items = NeonCatalog.freeRail,
-                                onGameClick = { game ->
-                                    showNeonToast("Katalog menyusul (Preview: ${game.title})")
-                                }
-                            )
+                            when (val state = catalogState) {
+                                CatalogUiState.Loading -> NeonCatalogLoadingState()
+                                CatalogUiState.Empty -> NeonCatalogEmptyState(onRetry = ::loadCatalog)
+                                is CatalogUiState.Error -> NeonCatalogErrorState(state.message, onRetry = ::loadCatalog)
+                                is CatalogUiState.Ready -> NeonGfnCatalogRail(
+                                    games = state.games,
+                                    totalCount = state.totalCount,
+                                    hasMore = state.nextCursor != null,
+                                    isLoadingMore = state.isLoadingMore,
+                                    loadMoreError = state.loadMoreError,
+                                    onLoadMore = ::loadMoreCatalog,
+                                    onRetryLoadMore = ::loadMoreCatalog,
+                                    onGameClick = { game -> showNeonToast("Game katalog dipilih: ${game.title}") }
+                                )
+                            }
                         }
 
                         // Diagnostics Card (Phase 2 Gamepad status & Test Gamepad trigger)
@@ -1290,9 +1477,10 @@ class MainActivity : ComponentActivity() {
             // Command Palette Sheet
             if (showCommandPalette) {
                 NeonCommandPalette(
+                    games = (catalogState as? CatalogUiState.Ready)?.games.orEmpty(),
                     onDismiss = { showCommandPalette = false },
                     onSelectGame = { gameTitle ->
-                        showNeonToast("Katalog menyusul (Preview: $gameTitle)")
+                        showNeonToast("Game katalog dipilih: $gameTitle")
                     }
                 )
             }

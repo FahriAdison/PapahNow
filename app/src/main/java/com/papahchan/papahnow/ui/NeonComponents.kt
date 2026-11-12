@@ -77,7 +77,8 @@ fun NeonTopBar(
     latencyText: String = "ID-JKT • estimasi",
     onTelemetryClick: () -> Unit = {},
     onBellClick: () -> Unit = {},
-    onAvatarClick: () -> Unit = {}
+    onAvatarClick: () -> Unit = {},
+    profileInitial: String = "P"
 ) {
     Row(
         modifier = Modifier
@@ -179,7 +180,7 @@ fun NeonTopBar(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "P",
+                        text = profileInitial.take(1).ifBlank { "P" },
                         color = NeonNoir.Txt,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold
@@ -196,7 +197,7 @@ fun NeonTopBar(
  */
 @Composable
 fun NeonHeroCarousel(
-    slides: List<HeroSlide> = NeonCatalog.heroSlides,
+    slides: List<HeroSlide> = emptyList(),
     onLaunchClick: (HeroSlide) -> Unit,
     onLibraryClick: () -> Unit
 ) {
@@ -445,9 +446,9 @@ fun NeonSearchBar(
  */
 @Composable
 fun NeonRailLandscape(
-    title: String = "Lanjutkan Sesi (Konsep / Preview)",
-    subtitle: String = "Konsep / Preview",
-    items: List<NeonGame> = NeonCatalog.resumeSessions,
+    title: String = "Lanjutkan Sesi",
+    subtitle: String = "Riwayat Cloud",
+    items: List<NeonGame> = emptyList(),
     onGameClick: (NeonGame) -> Unit
 ) {
     Column(modifier = Modifier.fillMaxWidth().padding(top = 16.dp)) {
@@ -499,7 +500,7 @@ fun NeonRailLandscape(
                             )
                             .border(1.dp, NeonNoir.Line, RoundedCornerShape(NeonNoir.RadiusMd))
                     ) {
-                        // Preview badge top-left
+                        // Catalog/source badge top-left
                         Box(
                             modifier = Modifier
                                 .align(Alignment.TopStart)
@@ -509,7 +510,7 @@ fun NeonRailLandscape(
                                 .padding(horizontal = 6.dp, vertical = 2.dp)
                         ) {
                             Text(
-                                text = "PREVIEW",
+                                text = game.tag?.uppercase() ?: "GFN",
                                 color = NeonNoir.Txt2,
                                 fontSize = 9.sp,
                                 fontWeight = FontWeight.Bold
@@ -662,7 +663,7 @@ fun NeonRailPortrait(
                             .border(1.dp, NeonNoir.Line, RoundedCornerShape(NeonNoir.RadiusMd))
                     ) {
                         // Tag top-left
-                        val tagText = game.tag ?: "Preview"
+                        val tagText = game.tag ?: "GFN"
                         val (tagBg, tagColor, tagBorder) = when (game.tagType) {
                             "free" -> Triple(NeonNoir.Amber, NeonNoir.AmberInk, NeonNoir.Amber)
                             "hot" -> Triple(Color(0xE00A0E1A), NeonNoir.Danger, Color(0x80FF6A4D))
@@ -676,13 +677,8 @@ fun NeonRailPortrait(
                                 .border(1.dp, tagBorder, RoundedCornerShape(NeonNoir.RadiusSm))
                                 .padding(horizontal = 6.dp, vertical = 2.dp)
                         ) {
-                            val displayTag = if (tagText.contains("Preview", ignoreCase = true)) {
-                                tagText.uppercase()
-                            } else {
-                                "${tagText.uppercase()} • PREVIEW"
-                            }
                             Text(
-                                text = displayTag,
+                                text = tagText.uppercase(),
                                 color = tagColor,
                                 fontSize = 9.sp,
                                 fontWeight = FontWeight.Bold
@@ -845,6 +841,7 @@ fun NeonDiagnosticsCard(
  */
 @Composable
 fun NeonCommandPalette(
+    games: List<NeonGame>,
     onDismiss: () -> Unit,
     onSelectGame: (String) -> Unit
 ) {
@@ -859,8 +856,8 @@ fun NeonCommandPalette(
         "coop" to "Co-op"
     )
 
-    val filteredGames = remember(query, activeFilter) {
-        NeonCatalog.allGames.filter { game ->
+    val filteredGames = remember(query, activeFilter, games) {
+        games.filter { game ->
             val matchesQuery = query.isBlank() ||
                 game.title.contains(query, ignoreCase = true) ||
                 game.meta.contains(query, ignoreCase = true)
@@ -1012,16 +1009,15 @@ fun NeonCommandPalette(
                                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
                                     // Thumbnail
-                                    Box(
+                                    GfnCatalogArtwork(
+                                        imageUrl = game.artworkUrl,
+                                        placeholder = game.inputBadge,
                                         modifier = Modifier
                                             .size(width = 40.dp, height = 48.dp)
                                             .clip(RoundedCornerShape(NeonNoir.RadiusSm))
                                             .background(game.gradientTop)
-                                            .border(1.dp, NeonNoir.Line, RoundedCornerShape(NeonNoir.RadiusSm)),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(text = game.inputBadge, fontSize = 14.sp)
-                                    }
+                                            .border(1.dp, NeonNoir.Line, RoundedCornerShape(NeonNoir.RadiusSm))
+                                    )
 
                                     // Titles & metadata
                                     Column(modifier = Modifier.weight(1f)) {
@@ -1042,43 +1038,13 @@ fun NeonCommandPalette(
                                         )
                                     }
 
-                                    // Preview Badge & Platform / Type Pill
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        // Preview Badge (konsisten dengan badge di kartu)
-                                        Box(
-                                            modifier = Modifier
-                                                .background(Color(0xD60A0E1A), RoundedCornerShape(NeonNoir.RadiusSm))
-                                                .border(1.dp, NeonNoir.Line, RoundedCornerShape(NeonNoir.RadiusSm))
-                                                .padding(horizontal = 6.dp, vertical = 3.dp)
-                                        ) {
-                                            Text(
-                                                text = "PREVIEW",
-                                                color = NeonNoir.Txt2,
-                                                fontSize = 9.5.sp,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                        }
-
-                                        // Platform / Type Pill
-                                        Box(
-                                            modifier = Modifier
-                                                .border(
-                                                    1.dp,
-                                                    if (game.tagType == "free") NeonNoir.Amber else NeonNoir.Line,
-                                                    RoundedCornerShape(NeonNoir.RadiusSm)
-                                                )
-                                                .padding(horizontal = 6.dp, vertical = 3.dp)
-                                        ) {
-                                            Text(
-                                                text = if (game.tagType == "free") "GRATIS" else "INSTAN",
-                                                color = if (game.tagType == "free") NeonNoir.Amber else NeonNoir.Txt2,
-                                                fontSize = 9.5.sp,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                        }
+                                    game.tag?.let { tag ->
+                                        Text(
+                                            text = tag.uppercase(),
+                                            color = if (game.tagType == "free") NeonNoir.Amber else NeonNoir.Txt2,
+                                            fontSize = 9.5.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
                                     }
                                 }
                             }
