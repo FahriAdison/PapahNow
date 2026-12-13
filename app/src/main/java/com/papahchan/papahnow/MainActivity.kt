@@ -86,6 +86,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.webrtc.DataChannel
@@ -132,8 +133,11 @@ class MainActivity : ComponentActivity() {
         private const val VIDEO_AFTER_ICE_TIMEOUT_MS = 10_000L
     }
 
-    private val authManager by lazy { GfnAuthManager(this) }
-    private val catalogRepository by lazy { GfnCatalogRepository() }
+    // applicationContext: an Activity reference inside a long-lived manager leaks
+    // the whole view tree on rotation. Both managers now share the process-wide
+    // session client instead of building their own OkHttpClient (thread pools).
+    private val authManager by lazy { GfnAuthManager(applicationContext, httpClient = GfnHttpClients.session) }
+    private val catalogRepository by lazy { GfnCatalogRepository(GfnHttpClients.session) }
 
     /**
      * Stable per-install device id for BOTH the x-device-id header and the
@@ -144,7 +148,8 @@ class MainActivity : ComponentActivity() {
         val existing = prefs.getString(STABLE_DEVICE_ID_KEY, null)
         if (!existing.isNullOrBlank()) return existing
         val fresh = UUID.randomUUID().toString()
-        prefs.edit().putString(STABLE_DEVICE_ID_KEY, fresh).commit()
+        // apply(): one-time write, no reason to fsync the disk on the Main thread.
+        prefs.edit().putString(STABLE_DEVICE_ID_KEY, fresh).apply()
         return fresh
     }
 
@@ -362,7 +367,8 @@ class MainActivity : ComponentActivity() {
         CrashDiagnostics.consumeCrash()?.let { lastCrash = it }
 
         // Initialize PeerConnection and StreamRenderer
-        peerConnectionWrapper = GfnPeerConnection(this, peerConnectionListener)
+        // applicationContext: GfnPeerConnection outlives this Activity instance.
+        peerConnectionWrapper = GfnPeerConnection(applicationContext, peerConnectionListener)
         gamepadController = GfnGamepadController { peerConnectionWrapper }
         streamRenderer = StreamRenderer(this).apply {
             peerConnectionWrapper?.let { pc ->
@@ -515,6 +521,9 @@ class MainActivity : ComponentActivity() {
             authTokenInput = ""
             if (connectAfterLogin) {
                 statusDetail = "Login berhasil. Memulai sesi..."
+                // Reflect the queue phase immediately instead of staying on
+                // "Authenticating..." for the whole 30-minute queue wait.
+                connectionState = ConnectionState.CREATING_SESSION
                 createSessionAndConnectInternal(sessionToken)
             } else {
                 connectionState = ConnectionState.DISCONNECTED
@@ -612,7 +621,12 @@ class MainActivity : ComponentActivity() {
     private fun connectDirectSignaling(url: String) {
         try {
             val uri = Uri.parse(url)
-            val host = uri.host ?: return
+            val host = uri.host ?: run {
+                errorMessage = "Direct signaling URL tidak memiliki host yang valid."
+                statusDetail = "Disconnected"
+                connectionState = ConnectionState.DISCONNECTED
+                return
+            }
             val port = if (uri.port != -1) uri.port else if (uri.scheme == "wss") 443 else 80
             val secure = uri.scheme == "wss"
             val pairingId = uri.getQueryParameter("pairing_id")
@@ -937,7 +951,7 @@ class MainActivity : ComponentActivity() {
         peerConnectionWrapper = null
 
         if (recreate) {
-            val wrapper = GfnPeerConnection(this, peerConnectionListener)
+            val wrapper = GfnPeerConnection(applicationContext, peerConnectionListener)
             peerConnectionWrapper = wrapper
             streamRenderer?.initRenderer(wrapper.eglBase.eglBaseContext, rendererEvents)
             streamRenderer?.clearImage()
@@ -983,9 +997,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // Analog stick events fire at 60-120Hz; updating a mutableStateOf that often
+    // recomposes the whole screen during streaming. Throttle to 4 updates/second.
+    private var lastPacketUiUpdateMs = 0L
+
+    private fun syncGamepadPacketCountThrottled() {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastPacketUiUpdateMs >= 250L) {
+            lastPacketUiUpdateMs = now
+            gamepadPacketsSent = gamepadController?.totalPacketsSent?.get() ?: 0
+        }
+    }
+
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
         if (gamepadController?.handleGenericMotionEvent(ev) == true) {
-            gamepadPacketsSent = gamepadController?.totalPacketsSent?.get() ?: 0
+            syncGamepadPacketCountThrottled()
             return true
         }
         return super.dispatchGenericMotionEvent(ev)
@@ -993,7 +1019,7 @@ class MainActivity : ComponentActivity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (gamepadController?.handleKeyEvent(event) == true) {
-            gamepadPacketsSent = gamepadController?.totalPacketsSent?.get() ?: 0
+            syncGamepadPacketCountThrottled()
             return true
         }
         return super.dispatchKeyEvent(event)
@@ -1006,6 +1032,8 @@ class MainActivity : ComponentActivity() {
             errorText = null,
             recreate = false
         )
+        // In-flight Cloudmatch stop requests finish, then the scope frees its threads.
+        sessionTeardownScope.cancel()
     }
 
     @Composable

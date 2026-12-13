@@ -58,8 +58,12 @@ class GfnSignalingClient(
     // the dispatcher and connection pool are reused across Connect cycles.
     private val okHttpClient = GfnHttpClients.signaling
 
+    // Written on Main (connect/disconnect) but read from OkHttp WS threads and
+    // the heartbeat coroutine: all four fields must be @Volatile.
+    @Volatile
     private var webSocket: WebSocket? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile
     private var heartbeatJob: Job? = null
     private val recentRx = ArrayDeque<String>()
     // Exactly one terminal callback per connection: OkHttp can deliver both
@@ -70,7 +74,9 @@ class GfnSignalingClient(
     private var lastAnswerSummary: String = ""
     private val ackSequence = AtomicInteger(1)
     // Native clients start at 0 and only adopt an id from a peer_info whose name matches peerName.
+    @Volatile
     private var clientId: Int = 0
+    @Volatile
     private var serverPeerId: Int = 1 // default server peer id is 1
     // NanaPlay native handshake: 12 random hex chars from a dashless UUID.
     private val peerName = "peer-" + UUID.randomUUID().toString().replace("-", "").take(12)
@@ -90,7 +96,8 @@ class GfnSignalingClient(
         }
 
         val fullUrl = urlBuilder.toString()
-        Log.i(TAG, "Connecting to signaling server: $fullUrl (peerName: $peerName)")
+        // Redact the pairing_id/session query: raw sessionId in Logcat leaks it.
+        Log.i(TAG, "Connecting to signaling server: $scheme://$host:$port$basePath/sign_in (peerName: $peerName, pairing=${!sessionId.isNullOrEmpty()})")
 
         val requestBuilder = Request.Builder().url(fullUrl)
             // Explicit Host without port, matching the native/web GDK handshake.
@@ -111,7 +118,7 @@ class GfnSignalingClient(
                     return
                 }
                 sendPeerInfo(webSocket)
-                startHeartbeat()
+                startHeartbeat(webSocket)
                 listener.onSignalingConnected()
             }
 
@@ -217,12 +224,16 @@ class GfnSignalingClient(
         socket.send(message)
     }
 
-    private fun startHeartbeat() {
+    private fun startHeartbeat(socket: WebSocket) {
+        // Use the socket handed to onOpen, not the field: onOpen can fire before
+        // the webSocket = ... assignment on the Main thread completes, leaving
+        // the heartbeat silently reading null forever.
         heartbeatJob?.cancel()
+        if (manualDisconnect.get()) return
         heartbeatJob = scope.launch {
-            while (isActive) {
+            while (isActive && !manualDisconnect.get()) {
                 delay(HEARTBEAT_INTERVAL_MS)
-                val sent = webSocket?.send(HEARTBEAT_MESSAGE) == true
+                val sent = socket.send(HEARTBEAT_MESSAGE)
                 Log.d(TAG, "Heartbeat sent: $HEARTBEAT_MESSAGE (accepted=$sent)")
             }
         }

@@ -85,9 +85,13 @@ class GfnGamepadController(
         val sent = pc.sendGamepadPacket(packet)
         if (sent) {
             totalPacketsSent.incrementAndGet()
-            Log.d(TAG, "Sent gamepad packet [seq=$seq, buttons=0x${Integer.toHexString(currentState.buttons)}, " +
-                "L=(${currentState.leftStickX}, ${currentState.leftStickY}), " +
-                "R=(${currentState.rightStickX}, ${currentState.rightStickY})]: ${bytesToHex(packet)}")
+            // Hex-formatted packet strings allocated on every send jank frames;
+            // only build them when verbose logging is actually enabled.
+            if (Log.isLoggable(TAG, Log.VERBOSE)) {
+                Log.v(TAG, "Sent gamepad packet [seq=$seq, buttons=0x${Integer.toHexString(currentState.buttons)}, " +
+                    "L=(${currentState.leftStickX}, ${currentState.leftStickY}), " +
+                    "R=(${currentState.rightStickX}, ${currentState.rightStickY})]: ${bytesToHex(packet)}")
+            }
         } else {
             Log.w(TAG, "Failed to send gamepad packet to WebRTC DataChannel")
         }

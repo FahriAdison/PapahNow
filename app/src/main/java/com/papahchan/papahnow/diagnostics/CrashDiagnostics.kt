@@ -82,7 +82,8 @@ object CrashDiagnostics {
         try {
             val prefs = prefs ?: return
             val value = "$stage @ ${nowTimestamp()}"
-            prefs.edit().putString(KEY_STAGE, value).commit()
+            // apply(): stage bookkeeping must not fsync the disk on the Main thread.
+            prefs.edit().putString(KEY_STAGE, value).apply()
         } catch (t: Throwable) {
             Log.w(TAG, "Failed to persist connect stage", t)
         }
@@ -93,7 +94,7 @@ object CrashDiagnostics {
         val prefs = prefs ?: return null
         val record = prefs.getString(KEY_CRASH, null)
         if (record != null) {
-            prefs.edit().remove(KEY_CRASH).remove(KEY_CRASH_TS).commit()
+            prefs.edit().remove(KEY_CRASH).remove(KEY_CRASH_TS).apply()
         }
         return record
     }
@@ -103,7 +104,7 @@ object CrashDiagnostics {
         val prefs = prefs ?: return null
         val stage = prefs.getString(KEY_STAGE, null)
         if (stage != null) {
-            prefs.edit().remove(KEY_STAGE).commit()
+            prefs.edit().remove(KEY_STAGE).apply()
         }
         return stage
     }

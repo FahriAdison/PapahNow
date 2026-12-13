@@ -71,9 +71,11 @@ class GfnAuthManager(
         isLenient = true
     }
 
-    private fun encryptedPrefs(): android.content.SharedPreferences? {
-        val ctx = context ?: return null
-        return try {
+    // MasterKey + Tink + disk I/O are expensive; rebuilding this on every auth
+    // call (including on the Main thread in onCreate) janks the UI. Build once.
+    private val cachedEncryptedPrefs: android.content.SharedPreferences? by lazy {
+        val ctx = context?.applicationContext ?: return@lazy null
+        try {
             val masterKey = MasterKey.Builder(ctx)
                 .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
                 .build()
@@ -89,6 +91,8 @@ class GfnAuthManager(
             null
         }
     }
+
+    private fun encryptedPrefs(): android.content.SharedPreferences? = cachedEncryptedPrefs
 
     private fun securePrefs(): android.content.SharedPreferences = preferencesOverride ?: encryptedPrefs() ?: memoryPrefs
 
@@ -323,7 +327,8 @@ class GfnAuthManager(
 }
 
 class InMemorySharedPreferences : android.content.SharedPreferences {
-    private val data = mutableMapOf<String, Any?>()
+    // Read from Main and Dispatchers.IO: ConcurrentHashMap keeps reads/writes safe.
+    private val data = java.util.concurrent.ConcurrentHashMap<String, Any?>()
     override fun getAll(): MutableMap<String, *> = data.toMutableMap()
     override fun getString(key: String?, defValue: String?): String? = data[key] as? String ?: defValue
     override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? = (data[key] as? MutableSet<String>) ?: defValues
@@ -337,22 +342,25 @@ class InMemorySharedPreferences : android.content.SharedPreferences {
     override fun unregisterOnSharedPreferenceChangeListener(listener: android.content.SharedPreferences.OnSharedPreferenceChangeListener?) {}
 
     inner class EditorImpl : android.content.SharedPreferences.Editor {
-        private val pending = mutableMapOf<String, Any?>()
-        private var clear = false
+        private val pending = java.util.concurrent.ConcurrentHashMap<String, Any?>()
+        private val clear = java.util.concurrent.atomic.AtomicBoolean(false)
         override fun putString(key: String?, value: String?): android.content.SharedPreferences.Editor { pending[key!!] = value; return this }
         override fun putStringSet(key: String?, values: MutableSet<String>?): android.content.SharedPreferences.Editor { pending[key!!] = values; return this }
         override fun putInt(key: String?, value: Int): android.content.SharedPreferences.Editor { pending[key!!] = value; return this }
         override fun putLong(key: String?, value: Long): android.content.SharedPreferences.Editor { pending[key!!] = value; return this }
         override fun putFloat(key: String?, value: Float): android.content.SharedPreferences.Editor { pending[key!!] = value; return this }
         override fun putBoolean(key: String?, value: Boolean): android.content.SharedPreferences.Editor { pending[key!!] = value; return this }
-        override fun remove(key: String?): android.content.SharedPreferences.Editor { pending[key!!] = null; data.remove(key); return this }
-        override fun clear(): android.content.SharedPreferences.Editor { clear = true; return this }
+        // Defer the removal to apply()/commit(): remove() must not mutate data
+        // before the caller finishes chaining writes.
+        override fun remove(key: String?): android.content.SharedPreferences.Editor { pending[key!!] = null; return this }
+        override fun clear(): android.content.SharedPreferences.Editor { clear.set(true); return this }
         override fun commit(): Boolean { apply(); return true }
         override fun apply() {
-            if (clear) data.clear()
+            if (clear.getAndSet(false)) data.clear()
             for ((k, v) in pending) {
                 if (v == null) data.remove(k) else data[k] = v
             }
+            pending.clear()
         }
     }
 }

@@ -121,7 +121,8 @@ class GfnPeerConnection(
     private fun initializeFactory() {
         if (!isFactoryInitialized) {
             val initOptions = PeerConnectionFactory.InitializationOptions.builder(context)
-                .setEnableInternalTracer(true)
+                // Tracer burns CPU/memory continuously; it is a debugging aid only.
+                .setEnableInternalTracer(false)
                 .createInitializationOptions()
             PeerConnectionFactory.initialize(initOptions)
             isFactoryInitialized = true

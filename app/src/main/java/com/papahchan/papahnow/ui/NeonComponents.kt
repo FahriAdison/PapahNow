@@ -863,8 +863,8 @@ fun NeonCommandPalette(
                 game.meta.contains(query, ignoreCase = true)
             val matchesFilter = when (activeFilter) {
                 "all" -> true
-                "controller" -> game.inputBadge == "🎮" || game.category == "controller"
-                "touch" -> game.inputBadge == "👆" || game.category == "touch"
+                "controller" -> game.inputBadge.contains("🎮") || game.category == "controller"
+                "touch" -> game.inputBadge.contains("👆") || game.category == "touch"
                 "free" -> game.tagType == "free" || game.category == "free"
                 "coop" -> game.category == "coop" || game.meta.contains("co-op", ignoreCase = true)
                 else -> true
