@@ -36,18 +36,26 @@ class StreamRenderer @JvmOverloads constructor(
     fun attachVideoTrack(videoTrack: VideoTrack) {
         if (currentVideoTrack == videoTrack) return
         detachVideoTrack()
-        Log.i(TAG, "Attaching VideoTrack (${videoTrack.id()}) to StreamRenderer")
-        currentVideoTrack = videoTrack
-        videoTrack.setEnabled(true)
-        videoTrack.addSink(this)
+        runCatching {
+            Log.i(TAG, "Attaching VideoTrack (${videoTrack.id()}) to StreamRenderer")
+            currentVideoTrack = videoTrack
+            videoTrack.setEnabled(true)
+            videoTrack.addSink(this)
+        }.onFailure { e ->
+            Log.w(TAG, "Failed to attach VideoTrack (already disposed?)", e)
+            currentVideoTrack = null
+        }
     }
 
     fun detachVideoTrack() {
-        currentVideoTrack?.let { track ->
+        val track = currentVideoTrack ?: return
+        currentVideoTrack = null
+        runCatching {
             Log.i(TAG, "Detaching VideoTrack (${track.id()}) from StreamRenderer")
             track.removeSink(this)
+        }.onFailure { e ->
+            Log.w(TAG, "VideoTrack already disposed while detaching", e)
         }
-        currentVideoTrack = null
     }
 
     fun cleanUp() {

@@ -53,6 +53,21 @@ class GfnGamepadController(
     val totalPacketsSent = AtomicInteger(0)
 
     /**
+     * Read-modify-write of the gamepad state must be atomic with the send,
+     * otherwise physical input events and the debug sequence overwrite each
+     * other's state mid-flight. Both sendCurrentState() and this helper take
+     * the same monitor, so the pair is reentrant-safe.
+     */
+    @Synchronized
+    private fun updateStateAndSend(transform: (GamepadState) -> GamepadState): Boolean {
+        val previous = currentState
+        currentState = transform(previous)
+        val sent = sendCurrentState()
+        if (!sent) currentState = previous
+        return sent
+    }
+
+    /**
      * Sends the current gamepad state to the server via input_channel_partially_reliable.
      * Buttons and analog axes are independent: release packets carry the last analog position,
      * and stick movements preserve currently pressed buttons.
@@ -109,10 +124,7 @@ class GfnGamepadController(
 
         // Only transmit if the button state actually changed (or first event)
         if (newButtons != currentButtons || event.repeatCount == 0) {
-            currentState = currentState.copy(buttons = newButtons)
-            val sent = sendCurrentState()
-            if (!sent) {
-                currentState = currentState.copy(buttons = currentButtons)
+            if (!updateStateAndSend { it.copy(buttons = newButtons) }) {
                 return false
             }
         }
@@ -182,14 +194,13 @@ class GfnGamepadController(
             if (rtVal > 0.5f) buttons = buttons or GfnGamepadPacket.BUTTON_RT
         }
 
-        currentState = currentState.copy(
+        updateStateAndSend { it.copy(
             buttons = buttons,
             leftStickX = lx,
             leftStickY = ly,
             rightStickX = rx,
             rightStickY = ry
-        )
-        sendCurrentState()
+        ) }
         return true
     }
 
@@ -216,43 +227,36 @@ class GfnGamepadController(
             delay(100)
 
             // Step 1: Neutral
-            currentState = GamepadState()
-            sendCurrentState()
+            updateStateAndSend { GamepadState() }
             onStep("Step 1/5: Sent neutral state (all 0)")
             delay(300)
 
             // Step 2: Press Button A
-            currentState = currentState.copy(buttons = GfnGamepadPacket.BUTTON_A)
-            sendCurrentState()
+            updateStateAndSend { it.copy(buttons = GfnGamepadPacket.BUTTON_A) }
             onStep("Step 2/5: Pressed Button A (bitmask 0x10)")
             delay(500)
 
             // Step 3: Release Button A
-            currentState = currentState.copy(buttons = 0)
-            sendCurrentState()
+            updateStateAndSend { it.copy(buttons = 0) }
             onStep("Step 3/5: Released Button A")
             delay(300)
 
             // Step 4: Move Left Stick Right (+1.0) and Up (-1.0)
-            currentState = currentState.copy(leftStickX = 1.0f, leftStickY = -1.0f)
-            sendCurrentState()
+            updateStateAndSend { it.copy(leftStickX = 1.0f, leftStickY = -1.0f) }
             onStep("Step 4/5: Moved Left Stick (X=+1.0, Y=-1.0/Up)")
             delay(500)
 
             // Step 5: Move Right Stick Right (+1.0)
-            currentState = currentState.copy(leftStickX = 0.0f, leftStickY = 0.0f, rightStickX = 1.0f, rightStickY = 0.0f)
-            sendCurrentState()
+            updateStateAndSend { it.copy(leftStickX = 0.0f, leftStickY = 0.0f, rightStickX = 1.0f, rightStickY = 0.0f) }
             onStep("Step 5/5: Moved Right Stick (X=+1.0)")
             delay(500)
 
             // Step 6: Return to neutral
-            currentState = GamepadState()
-            sendCurrentState()
+            updateStateAndSend { GamepadState() }
             onStep("Complete: Gamepad reset to neutral. Total sent: ${totalPacketsSent.get()}")
             return true
         } finally {
-            currentState = GamepadState()
-            sendCurrentState()
+            updateStateAndSend { GamepadState() }
         }
     }
 

@@ -1020,7 +1020,12 @@ class MainActivity : ComponentActivity() {
             if (connectionState != ConnectionState.DISCONNECTED) {
                 streamRenderer?.let { renderer ->
                     AndroidView(
-                        factory = { renderer },
+                        // Detach from any stale parent first: on fast reconnect the
+                        // renderer may still be attached to a removed AndroidView holder.
+                        factory = {
+                            (renderer.parent as? android.view.ViewGroup)?.removeView(renderer)
+                            renderer
+                        },
                         modifier = Modifier.fillMaxSize()
                     )
                 }
@@ -1105,7 +1110,10 @@ class MainActivity : ComponentActivity() {
                         packetsSent = gamepadPacketsSent,
                         debugStatus = gamepadDebugStatus,
                         onTestGamepadClick = {
-                            lifecycleScope.launch {
+                            // Cancel any prior sequence: repeated clicks must not stack
+                            // parallel sequences sending packets to the same channel.
+                            debugSequenceJob?.cancel()
+                            debugSequenceJob = lifecycleScope.launch {
                                 gamepadDebugStatus = "Running debug sequence..."
                                 gamepadController?.runDebugSequence { step ->
                                     runOnUiThread {

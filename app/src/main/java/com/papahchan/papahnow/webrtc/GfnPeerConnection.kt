@@ -49,8 +49,16 @@ class GfnPeerConnection(
 
     val eglBase: EglBase = EglBase.create()
     private var peerConnectionFactory: PeerConnectionFactory? = null
+    @Volatile
     private var peerConnection: PeerConnection? = null
     private var cachedNvstSdp: String? = null
+
+    // Guards all native WebRTC resource access. DataChannel/PeerConnection JNI
+    // calls racing with dispose() can crash natively, so every send/state check
+    // and the dispose path itself are serialized through this lock.
+    private val resourceLock = Any()
+    @Volatile
+    private var isDisposed = false
 
     // Input/stats/control channels negotiated before or during connection.
     // Exposed as properties with public read access so callers can check state.
@@ -131,6 +139,19 @@ class GfnPeerConnection(
     }
 
     fun createPeerConnection(iceServers: List<IceServerConfig> = emptyList()): Boolean {
+        synchronized(resourceLock) {
+            if (isDisposed) {
+                Log.w(TAG, "Cannot create PeerConnection: already disposed")
+                return false
+            }
+            // Dispose any previous instance before overwriting, otherwise the old
+            // native handle leaks and its callbacks keep firing.
+            runCatching {
+                peerConnection?.close()
+                peerConnection?.dispose()
+            }.onFailure { Log.w(TAG, "Error disposing previous PeerConnection", it) }
+            peerConnection = null
+        }
         localIceCandidateCount = 0
         remoteIceCandidateCount = 0
         localHostCandidateCount = 0
@@ -351,34 +372,19 @@ class GfnPeerConnection(
     }
 
     private fun closeDataChannels() {
-        try {
-            partialChannel?.unregisterObserver()
-            partialChannel?.close()
-        } catch (_: Exception) {}
+        val channels = listOf(partialChannel, controlChannel, inputChannelV1, cursorChannel, statsChannel)
+        channels.forEach { ch ->
+            runCatching {
+                ch?.unregisterObserver()
+                ch?.close()
+                // Release the native handle, not just the Java wrapper.
+                ch?.dispose()
+            }.onFailure { Log.w(TAG, "Error closing DataChannel", it) }
+        }
         partialChannel = null
-
-        try {
-            controlChannel?.unregisterObserver()
-            controlChannel?.close()
-        } catch (_: Exception) {}
         controlChannel = null
-
-        try {
-            inputChannelV1?.unregisterObserver()
-            inputChannelV1?.close()
-        } catch (_: Exception) {}
         inputChannelV1 = null
-
-        try {
-            cursorChannel?.unregisterObserver()
-            cursorChannel?.close()
-        } catch (_: Exception) {}
         cursorChannel = null
-
-        try {
-            statsChannel?.unregisterObserver()
-            statsChannel?.close()
-        } catch (_: Exception) {}
         statsChannel = null
     }
 
@@ -534,7 +540,10 @@ class GfnPeerConnection(
 
     /** Adds one candidate and records the boolean result for diagnostics. */
     private fun addRemoteIceCandidateNow(iceCandidate: IceCandidate) {
-        val added = peerConnection?.addIceCandidate(iceCandidate) ?: false
+        if (isDisposed) return
+        val added = runCatching { peerConnection?.addIceCandidate(iceCandidate) ?: false }
+            .onFailure { Log.w(TAG, "addIceCandidate threw (connection disposed?)", it) }
+            .getOrDefault(false)
         if (added) {
             remoteIceAddedCount++
             Log.d(
@@ -594,33 +603,46 @@ class GfnPeerConnection(
             "lastPeerConnectionState=${lastPeerConnectionState?.name ?: "n/a"}"
     }
 
-    fun isGamepadChannelOpen(): Boolean =
-        partialChannel?.state() == DataChannel.State.OPEN
+    fun isGamepadChannelOpen(): Boolean {
+        if (isDisposed) return false
+        val channel = partialChannel ?: return false
+        return synchronized(resourceLock) {
+            !isDisposed && runCatching { channel.state() == DataChannel.State.OPEN }.getOrDefault(false)
+        }
+    }
 
-    fun isControlChannelOpen(): Boolean =
-        controlChannel?.state() == DataChannel.State.OPEN
+    fun isControlChannelOpen(): Boolean {
+        if (isDisposed) return false
+        val channel = controlChannel ?: return false
+        return synchronized(resourceLock) {
+            !isDisposed && runCatching { channel.state() == DataChannel.State.OPEN }.getOrDefault(false)
+        }
+    }
 
-    fun sendGamepadPacket(packet: ByteArray): Boolean {
+    fun sendGamepadPacket(packet: ByteArray): Boolean = synchronized(resourceLock) {
+        if (isDisposed) {
+            Log.w(TAG, "Cannot send gamepad packet: connection disposed")
+            return false
+        }
         val channel = partialChannel ?: run {
             Log.w(TAG, "Cannot send gamepad packet: partialChannel is null")
             return false
         }
-        val state = channel.state()
+        val state = runCatching { channel.state() }.getOrDefault(DataChannel.State.CLOSED)
         if (state != DataChannel.State.OPEN) {
             Log.w(TAG, "Cannot send gamepad packet: partialChannel state is $state (expected OPEN)")
             return false
         }
-        return try {
+        return runCatching {
             val buffer = DataChannel.Buffer(java.nio.ByteBuffer.wrap(packet), true)
             val sent = channel.send(buffer)
             if (!sent) {
                 Log.w(TAG, "partialChannel.send returned false")
             }
             sent
-        } catch (e: Exception) {
+        }.onFailure { e ->
             Log.e(TAG, "Exception sending gamepad packet to DataChannel", e)
-            false
-        }
+        }.getOrDefault(false)
     }
 
     fun dataChannelDiagnostics(): String {
@@ -629,16 +651,21 @@ class GfnPeerConnection(
         val v1 = inputChannelV1
         val cursor = cursorChannel
         val stats = statsChannel
-        return "DataChannels: " +
-            "gamepad[id=${partial?.id() ?: -1}, label=${partial?.label() ?: "n/a"}]=${partial?.state() ?: "null"}, " +
-            "control[id=${control?.id() ?: -1}, label=${control?.label() ?: "n/a"}]=${control?.state() ?: "null"}, " +
-            "v1[id=${v1?.id() ?: -1}]=${v1?.state() ?: "null"}, " +
-            "cursor[id=${cursor?.id() ?: -1}]=${cursor?.state() ?: "null"}, " +
-            "stats[id=${stats?.id() ?: -1}]=${stats?.state() ?: "null"}"
+        if (isDisposed) return "DataChannels: disposed"
+        return runCatching {
+            "DataChannels: " +
+                "gamepad[id=${partial?.id() ?: -1}, label=${partial?.label() ?: "n/a"}]=${partial?.state() ?: "null"}, " +
+                "control[id=${control?.id() ?: -1}, label=${control?.label() ?: "n/a"}]=${control?.state() ?: "null"}, " +
+                "v1[id=${v1?.id() ?: -1}]=${v1?.state() ?: "null"}, " +
+                "cursor[id=${cursor?.id() ?: -1}]=${cursor?.state() ?: "null"}, " +
+                "stats[id=${stats?.id() ?: -1}]=${stats?.state() ?: "null"}"
+        }.getOrDefault("DataChannels: unavailable (channel disposed mid-read)")
     }
 
     fun dispose() {
         Log.i(TAG, "Disposing PeerConnection resources...")
+        isDisposed = true
+        synchronized(resourceLock) {}
         synchronized(iceLock) {
             pendingRemoteIceCandidates.clear()
             pendingLocalIceCandidates.clear()

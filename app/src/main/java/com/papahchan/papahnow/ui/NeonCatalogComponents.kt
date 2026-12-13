@@ -31,6 +31,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -291,20 +292,18 @@ fun GfnCatalogArtwork(imageUrl: String?, placeholder: String, modifier: Modifier
         if (value == null && imageUrl?.startsWith("https://") == true) {
             value = withContext(Dispatchers.IO) {
                 runCatching {
-                    CatalogArtworkCache.get(imageUrl) ?: URL(imageUrl).openConnection().run {
-                        connectTimeout = 8_000
-                        readTimeout = 10_000
-                        getInputStream().use { input -> BitmapFactory.decodeStream(input) }
-                            ?.also { CatalogArtworkCache.put(imageUrl, it) }
-                    }
+                    CatalogArtworkCache.get(imageUrl)
+                        ?: decodeDownsampledArtwork(imageUrl)?.also { CatalogArtworkCache.put(imageUrl, it) }
                 }.getOrNull()
             }
         }
     }
+    // Cache the ImageBitmap conversion so recompositions don't re-wrap every frame.
+    val imageBitmap = remember(bitmap) { bitmap?.asImageBitmap() }
     Box(modifier = modifier, contentAlignment = Alignment.Center) {
-        if (bitmap != null) {
+        if (imageBitmap != null) {
             Image(
-                bitmap = bitmap!!.asImageBitmap(),
+                bitmap = imageBitmap,
                 contentDescription = "Artwork game dari GeForce NOW",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
@@ -312,6 +311,43 @@ fun GfnCatalogArtwork(imageUrl: String?, placeholder: String, modifier: Modifier
         } else {
             Text(text = placeholder, color = NeonNoir.Txt2, fontSize = 14.sp)
         }
+    }
+}
+
+/**
+ * Two-pass decode with downsampling: box art / hero images are 1080p-4K, but the
+ * slots render at ~124dp-160dp. Decoding at full resolution (~8-16 MB per bitmap)
+ * churned the 12 MB LruCache, forced constant re-downloads, and risked OOM.
+ */
+private const val ARTWORK_MAX_DIMENSION = 512
+
+private fun decodeDownsampledArtwork(imageUrl: String): Bitmap? {
+    val connection = URL(imageUrl).openConnection() as? java.net.HttpURLConnection ?: return null
+    try {
+        connection.connectTimeout = 8_000
+        connection.readTimeout = 10_000
+        val source = connection.inputStream
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeStream(source, null, bounds)
+        source.close()
+
+        var sampleSize = 1
+        while (bounds.outWidth / (sampleSize * 2) >= ARTWORK_MAX_DIMENSION ||
+            bounds.outHeight / (sampleSize * 2) >= ARTWORK_MAX_DIMENSION
+        ) {
+            sampleSize *= 2
+        }
+
+        val input = connection.inputStream
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
+        val bitmap = BitmapFactory.decodeStream(input, null, options)
+        input.close()
+        return bitmap
+    } finally {
+        connection.disconnect()
     }
 }
 

@@ -28,7 +28,6 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
-import okhttp3.Response
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.URI
 import java.util.TimeZone
@@ -447,9 +446,14 @@ class GfnSessionClient(
     /** Rejects hosts that would produce an invalid URL (blank, leading/trailing dot, ".."). */
     private fun usableSessionHost(value: String?): String? {
         val host = value?.trim().orEmpty()
-        return host.takeIf {
-            it.isNotBlank() && !it.startsWith(".") && !it.endsWith(".") && !it.contains("..")
-        }
+        if (host.isBlank() || host.startsWith(".") || host.endsWith(".") || host.contains("..")) return null
+        // Only strict hostname characters; anything else (@, /, ?, #, whitespace)
+        // could smuggle the session request (and its GFNJWT) to another origin.
+        if (!Regex("^[A-Za-z0-9.-]+$").matches(host)) return null
+        val isTrustedDomain = host.endsWith(".nvidiagrid.net", ignoreCase = true) ||
+            host.endsWith(".nvidia.com", ignoreCase = true)
+        val isIpv4 = Regex("^(\\d{1,3}\\.){3}\\d{1,3}$").matches(host)
+        return host.takeIf { isTrustedDomain || isIpv4 }
     }
 
     /** Parses the host out of a resourcePath URL (rtsp/rtsps/wss/https). */
@@ -677,7 +681,7 @@ class GfnSessionClient(
      * from that response; doing the PUT against the stale host sent signaling
      * to the wrong server (404 on /nvst/sign_in).
      */
-    private fun claimSession(
+    private suspend fun claimSession(
         host: String,
         sessionId: String,
         authToken: String,
@@ -813,7 +817,7 @@ class GfnSessionClient(
      * session URL up to 3 times (1s apart) and stop as soon as a non-empty list of
      * ICE servers is present, matching the native client's post-claim GET.
      */
-    private fun fetchClaimIceServers(
+    private suspend fun fetchClaimIceServers(
         host: String,
         sessionId: String,
         authToken: String,
@@ -822,7 +826,9 @@ class GfnSessionClient(
         val pollUrl = "https://$host/v2/session/$sessionId"
         for (attempt in 1..3) {
             try {
-                if (attempt > 1) Thread.sleep(1000L)
+                // delay() is cancellable: a Disconnect during the wait must stop
+                // this loop immediately instead of sleeping through it.
+                if (attempt > 1) delay(1000L)
                 val request = cloudmatchRequest(pollUrl, authToken, clientId)
                     .get()
                     .build()
@@ -1029,14 +1035,16 @@ class GfnSessionClient(
         Log.d(TAG, "Request body: $payload")
 
         try {
-            val response = httpClient.newCall(request).execute()
-            var body = response.body?.string() ?: ""
+            val (createCode, createSuccess, createBodyText) = httpClient.newCall(request).execute().use { resp ->
+                Triple(resp.code, resp.isSuccessful, resp.body?.string().orEmpty())
+            }
+            var body = createBodyText
 
-            if (!response.isSuccessful) {
+            if (!createSuccess) {
                 // Surface the exact outgoing request in the UI, not just Logcat, so the
                 // 500 can be diffed against NanaPlay/browser captures without a cable.
                 val detail = buildString {
-                    append("Session creation failed: HTTP ${response.code}\n")
+                    append("Session creation failed: HTTP $createCode\n")
                     append("URL: POST $endpoint\n")
                     append("Headers:\n")
                     append(maskedHeaders(request)).append('\n')
@@ -1049,8 +1057,17 @@ class GfnSessionClient(
                 return@withContext Result.failure(Exception(detail))
             }
 
-            var sessionResp = json.decodeFromString<SessionResponse>(body)
-            var session = sessionResp.session ?: return@withContext Result.failure(Exception("No session object in response: $body"))
+            var sessionResp = runCatching { json.decodeFromString<SessionResponse>(body) }.getOrNull()
+            if (sessionResp == null) {
+                return@withContext Result.failure(
+                    Exception("Malformed JSON in session create response: ${redactIceCredentials(body).take(500)}")
+                )
+            }
+            var session = sessionResp.session
+                ?: return@withContext Result.failure(
+                    // Redact: the error body can carry ICE/TURN credentials.
+                    Exception("No session object in response: ${redactIceCredentials(body).take(500)}")
+                )
             allocatedSessionId = session.sessionId.takeIf { it.isNotBlank() }
             // Kept for the polling diagnostic banner (body is reassigned by polls).
             val createResponseBody = body
@@ -1095,10 +1112,19 @@ class GfnSessionClient(
                 // A single transport failure (Wi-Fi -> LTE handoff, DNS flap,
                 // read timeout) must not kill the whole queue: count it, report
                 // it, and keep polling until the 30-minute budget is exhausted.
-                val pollResponse: Response
+                var pollCode: Int
+                var pollSuccess: Boolean
+                var pollBodyText: String
                 try {
-                    pollResponse = httpClient.newCall(pollReq).execute()
-                    body = pollResponse.body?.string() ?: ""
+                    // .use guarantees the OkHttp Response (and its socket) is
+                    // released even when string() throws mid-read.
+                    val outcome = httpClient.newCall(pollReq).execute().use { resp ->
+                        Triple(resp.code, resp.isSuccessful, resp.body?.string().orEmpty())
+                    }
+                    pollCode = outcome.first
+                    pollSuccess = outcome.second
+                    pollBodyText = outcome.third
+                    body = pollBodyText
                     // The blocking call above is not cancellable; observe a
                     // Disconnect that happened while it was in flight before
                     // processing/claiming this response.
@@ -1122,17 +1148,17 @@ class GfnSessionClient(
                 }
                 consecutiveTransportFailures = 0
                 lastPollBody = body
-                if (!pollResponse.isSuccessful) {
-                    pollLines += "Poll $retries/$MAX_POLL_ATTEMPTS: HTTP ${pollResponse.code}, status=n/a, connectionInfo=no, url=$pollUrl"
-                    Log.w(TAG, "Poll $retries/$MAX_POLL_ATTEMPTS failed: HTTP ${pollResponse.code} (body redacted, length=${body.length})")
+                if (!pollSuccess) {
+                    pollLines += "Poll $retries/$MAX_POLL_ATTEMPTS: HTTP $pollCode, status=n/a, connectionInfo=no, url=$pollUrl"
+                    Log.w(TAG, "Poll $retries/$MAX_POLL_ATTEMPTS failed: HTTP $pollCode (body redacted, length=${body.length})")
                     val failedHost = runCatching { URI(pollUrl).host }.getOrNull() ?: pollUrl
-                    if (isPermanentPollError(pollResponse.code)) {
-                        permanentPollErrorCode = pollResponse.code
-                        pollLines += "Stopped: HTTP ${pollResponse.code} (permanent client error)"
-                        onProgress("Session poll stopped: HTTP ${pollResponse.code} @ $failedHost — sesi ditolak server, coba login ulang / ganti server")
+                    if (isPermanentPollError(pollCode)) {
+                        permanentPollErrorCode = pollCode
+                        pollLines += "Stopped: HTTP $pollCode (permanent client error)"
+                        onProgress("Session poll stopped: HTTP $pollCode @ $failedHost — sesi ditolak server, coba login ulang / ganti server")
                         break
                     }
-                    if (pollResponse.code == 500) {
+                    if (pollCode == 500) {
                         consecutivePoll500s++
                         if (consecutivePoll500s >= MAX_CONSECUTIVE_POLL_500S) {
                             consecutive500Abort = true
@@ -1143,18 +1169,28 @@ class GfnSessionClient(
                     } else {
                         consecutivePoll500s = 0
                     }
-                    onProgress("Session poll failed (HTTP ${pollResponse.code}) @ $failedHost; retrying...")
+                    onProgress("Session poll failed (HTTP $pollCode) @ $failedHost; retrying...")
                     continue
                 }
                 consecutivePoll500s = 0
 
-                sessionResp = json.decodeFromString<SessionResponse>(body)
+                val parsed = runCatching { json.decodeFromString<SessionResponse>(body) }.getOrNull()
+                if (parsed == null) {
+                    // A corrupt/HTML response must not kill the 30-minute queue.
+                    if (pollLines.size >= 30) pollLines.removeAt(0)
+                    pollLines += "Poll $retries/$MAX_POLL_ATTEMPTS: malformed JSON body (len=${body.length}), url=$pollUrl"
+                    Log.w(TAG, "Poll $retries/$MAX_POLL_ATTEMPTS returned malformed JSON (len=${body.length})")
+                    onProgress("Session poll returned unreadable response; retrying...")
+                    continue
+                }
+                sessionResp = parsed
                 // Merge: queued responses omit connectionInfo/sessionControlInfo, so a
                 // replace would erase a server host learned from an earlier response.
                 session = session.mergedWith(sessionResp.session ?: session)
                 allocatedSessionId = session.sessionId.takeIf { it.isNotBlank() }
                 val connectionSummary = session.connectionInfo?.let { "yes(${it.size})" } ?: "no"
-                pollLines += "Poll $retries/$MAX_POLL_ATTEMPTS: HTTP ${pollResponse.code}, " +
+                if (pollLines.size >= 30) pollLines.removeAt(0)
+                pollLines += "Poll $retries/$MAX_POLL_ATTEMPTS: HTTP $pollCode, " +
                     "status=${session.status}, queue=${session.effectiveQueuePosition()}, " +
                     "connectionInfo=$connectionSummary, url=$pollUrl"
                 Log.i(
